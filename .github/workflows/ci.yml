@@ -162,7 +162,9 @@ jobs:
   # ── Python client (sodp) ─────────────────────────────────────────────────────
   python:
     name: Python client (install · test)
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest became 26.04, which has no Python 3.9 build,
+    # and the package still supports 3.9 (requires-python >=3.9).
+    runs-on: ubuntu-24.04
     needs: changes
     if: |
       github.event_name == 'push' ||

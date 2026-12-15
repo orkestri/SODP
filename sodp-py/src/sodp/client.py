@@ -63,6 +63,9 @@ class _WatchEntry:
     value:       Any  = None
     initialized: bool = False
     params:      dict | None = None
+    # Whether the server knows about this key on the current connection.
+    # An entry outlives its callbacks, so a later watch() must not assume it.
+    subscribed:  bool = False
 
 
 # ── SodpClient ─────────────────────────────────────────────────────────────────
@@ -172,17 +175,7 @@ class SodpClient:
                         await self._recv_loop(ws)
                     finally:
                         sender.cancel()
-                        self._ws            = None
-                        self._authenticated = False
-                        for fut in self._pending_calls.values():
-                            if not fut.done():
-                                fut.set_exception(
-                                    ConnectionError("[SODP] connection lost")
-                                )
-                        self._pending_calls.clear()
-                        self._call_queue.clear()
-                        if self._on_disconnect_cb:
-                            self._on_disconnect_cb()
+                        self._on_connection_lost()
 
             except asyncio.CancelledError:
                 break
@@ -262,18 +255,30 @@ class SodpClient:
         logger.debug('[SODP] authenticated as "%s"', body.get("sub"))
         await self._on_ready()
 
+    def _on_connection_lost(self) -> None:
+        self._ws            = None
+        self._authenticated = False
+        for entry in self._watches.values():
+            entry.subscribed = False
+        for fut in self._pending_calls.values():
+            if not fut.done():
+                fut.set_exception(
+                    ConnectionError("[SODP] connection lost")
+                )
+        self._pending_calls.clear()
+        self._call_queue.clear()
+        if self._on_disconnect_cb:
+            self._on_disconnect_cb()
+
     async def _on_ready(self) -> None:
         self._authenticated = True
 
         # Re-subscribe: use RESUME for keys we have a version for (missed deltas),
         # WATCH for brand-new or never-initialised keys.
-        for key, entry in self._watches.items():
+        for entry in self._watches.values():
             if not entry.callbacks:
                 continue
-            if entry.version > 0:
-                self._send_resume(key, entry.version, entry.params)
-            else:
-                self._send_watch(key, entry.params)
+            self._subscribe(entry)
 
         # Flush calls queued before authentication.
         for ftype, stream_id, body in self._call_queue:
@@ -362,6 +367,14 @@ class SodpClient:
         else:
             self._call_queue.append((ftype, stream_id, body))
 
+    def _subscribe(self, entry: _WatchEntry) -> None:
+        """Subscribe an entry on the current connection, resuming when it has a version."""
+        if entry.version > 0:
+            self._send_resume(entry.key, entry.version, entry.params)
+        else:
+            self._send_watch(entry.key, entry.params)
+        entry.subscribed = True
+
     def _send_watch(self, key: str, params: dict | None = None) -> None:
         body: dict[str, Any] = {"state": key}
         if params is not None:
@@ -396,8 +409,6 @@ class SodpClient:
         if not entry:
             entry = _WatchEntry(key=key, params=params)
             self._watches[key] = entry
-            if self._authenticated:
-                self._send_watch(key, params)
         elif entry.initialized:
             # Fire immediately with the cached snapshot.
             meta   = WatchMeta(version=entry.version, initialized=True, source="cache")
@@ -406,6 +417,10 @@ class SodpClient:
                 asyncio.create_task(result)
 
         entry.callbacks.add(callback)
+        # A key left without callbacks is skipped on reconnect, so it may not
+        # be subscribed on this connection even though the entry exists.
+        if self._authenticated and not entry.subscribed:
+            self._subscribe(entry)
 
         def unsub() -> None:
             entry.callbacks.discard(callback)
@@ -445,6 +460,8 @@ class SodpClient:
                 body["params"] = params
             self._send_raw(_WATCH, self._next_stream_id, body)
             self._next_stream_id += 1
+            for key in keys:
+                self._watches[key].subscribed = True
 
         def unsub() -> None:
             for key in keys:
