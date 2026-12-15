@@ -121,6 +121,9 @@ interface WatchEntry {
   value:       unknown;
   initialized: boolean;
   params?:     Record<string, unknown>;
+  // Whether the server knows about this key on the current connection.
+  // An entry outlives its callbacks, so a later watch() must not assume it.
+  subscribed:  boolean;
 }
 
 interface PendingCall {
@@ -250,6 +253,7 @@ export class SodpClient {
     this.streamToKey   = new Map();
     this.nextStreamId  = 10;
     this.nextSeq       = 0;
+    for (const entry of this.watches.values()) entry.subscribed = false;
 
     // Reject all pending calls — the server won't respond to them anymore.
     for (const [, pending] of this.pendingCalls) {
@@ -321,13 +325,9 @@ export class SodpClient {
 
     // Re-subscribe after reconnect.  Keys with a known version use RESUME so
     // the server replays any missed deltas before sending STATE_INIT.
-    for (const [key, entry] of this.watches) {
+    for (const entry of this.watches.values()) {
       if (entry.callbacks.size === 0) continue;
-      if (entry.version > 0) {
-        this.sendResume(key, entry.version, entry.params);
-      } else {
-        this.sendWatch(key, entry.params);
-      }
+      this.subscribe(entry);
     }
 
     // Flush calls that were queued before the connection was ready.
@@ -429,6 +429,16 @@ export class SodpClient {
     }
   }
 
+  /** Subscribe an entry on the current connection, resuming when it has a version. */
+  private subscribe(entry: WatchEntry): void {
+    if (entry.version > 0) {
+      this.sendResume(entry.key, entry.version, entry.params);
+    } else {
+      this.sendWatch(entry.key, entry.params);
+    }
+    entry.subscribed = true;
+  }
+
   private sendWatch(key: string, params?: Record<string, unknown>): void {
     // stream_id is arbitrary here — server will allocate its own and echo it
     // back in STATE_INIT body.state, which is where we populate streamToKey.
@@ -460,14 +470,16 @@ export class SodpClient {
     let entry = this.watches.get(key);
 
     if (!entry) {
-      entry = { key, callbacks: new Set(), version: 0, value: null, initialized: false, params };
+      entry = { key, callbacks: new Set(), version: 0, value: null, initialized: false, params, subscribed: false };
       this.watches.set(key, entry);
-      if (this.authenticated) this.sendWatch(key, params);
     } else if (entry.initialized) {
       // Fire immediately only when we have a confirmed value from the server.
       // If still waiting for STATE_INIT, the callback will fire when it arrives.
       cb(entry.value, { version: entry.version, initialized: entry.initialized, source: "cache" });
     }
+    // A key left without callbacks is skipped on reconnect, so it may not be
+    // subscribed on this connection even though the entry exists.
+    if (this.authenticated && !entry.subscribed) this.subscribe(entry);
 
     entry.callbacks.add(cb);
 
@@ -489,7 +501,7 @@ export class SodpClient {
     for (const key of keys) {
       let entry = this.watches.get(key);
       if (!entry) {
-        entry = { key, callbacks: new Set(), version: 0, value: null, initialized: false, params };
+        entry = { key, callbacks: new Set(), version: 0, value: null, initialized: false, params, subscribed: false };
         this.watches.set(key, entry);
       } else if (entry.initialized) {
         cb(entry.value, { version: entry.version, initialized: entry.initialized, source: "cache" });
@@ -502,6 +514,7 @@ export class SodpClient {
       const body: Record<string, unknown> = { states: keys };
       if (params) body.params = params;
       this.send(WATCH, this.nextStreamId++, body);
+      for (const key of keys) this.watches.get(key)!.subscribed = true;
     }
 
     return () => {
